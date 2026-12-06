@@ -1,11 +1,17 @@
 # backend/core/pipeline.py
+import tempfile
 from pathlib import Path
 from typing import Optional
 import openpyxl
 import pandas as pd
-from .excel_converter import ensure_xlsx
 
-from .excel_patcher import generate_audit_report, patch_product_workbook
+from .excel_converter import ensure_xlsx
+from .excel_patcher import (
+    generate_audit_report,
+    generate_dev_audit_report,
+    patch_product_workbook,
+    verify_workbook_integrity,
+)
 from .matcher import HybridProductMatcher
 from .models import (
     CatalogItem,
@@ -105,7 +111,6 @@ class CatalogSyncPipeline:
         df = pd.read_excel(farmer_path, dtype=str)
         df = df.dropna(how="all")
 
-        # Normalize column lookup case-insensitively
         col_lookup = {clean_whitespace(c).lower(): c for c in df.columns}
 
         def pick(row: pd.Series, *candidates: str, default=""):
@@ -138,7 +143,7 @@ class CatalogSyncPipeline:
 
             farmer_items.append(
                 FarmerItem(
-                    row_index=int(idx) + 2,  # 1-based Excel row index
+                    row_index=int(idx) + 2,
                     product_name=name,
                     product_category=clean_whitespace(str(pick(row, "Product Category"))),
                     ordered_quantity=_safe_float(pick(row, "Ordered Quantity"), 0.0) or 0.0,
@@ -163,22 +168,38 @@ class CatalogSyncPipeline:
         catalog_path: str | Path,
         output_catalog_path: str | Path,
         output_report_path: str | Path,
+        dev_report_path: Optional[str | Path] = None,
     ) -> SyncResult:
-        work_dir = Path(output_catalog_path).parent
-        safe_farmer = ensure_xlsx(farmer_path, work_dir / "_normalized_farmer.xlsx")
-        safe_catalog = ensure_xlsx(catalog_path, work_dir / "_normalized_catalog.xlsx")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            safe_farmer = ensure_xlsx(farmer_path, tmp_path / "_normalized_farmer.xlsx")
+            safe_catalog = ensure_xlsx(catalog_path, tmp_path / "_normalized_catalog.xlsx")
 
-        catalog = self.load_catalog(safe_catalog)
-        farmer_items = self.load_farmer_extract(safe_farmer)
+            catalog = self.load_catalog(safe_catalog)
+            farmer_items = self.load_farmer_extract(safe_farmer)
 
-        records: list[SyncRecord] = [
-            self.matcher.match_item(f_item, catalog) for f_item in farmer_items
-        ]
+            records: list[SyncRecord] = [
+                self.matcher.match_item(f_item, catalog) for f_item in farmer_items
+            ]
 
-        patch_product_workbook(safe_catalog, output_catalog_path, records)
-        generate_audit_report(output_report_path, records)
+            patch_product_workbook(safe_catalog, output_catalog_path, records)
+            generate_audit_report(output_report_path, records)
+            diff_summary = verify_workbook_integrity(safe_catalog, output_catalog_path, records)
 
-        return self._build_result(records)
+            if dev_report_path:
+                generate_dev_audit_report(
+                    dev_report_path=dev_report_path,
+                    catalog=catalog,
+                    farmer_items=farmer_items,
+                    records=records,
+                    diff_summary=diff_summary,
+                    llm_model=self.matcher.model,
+                    llm_enabled=self.matcher.llm_enabled,
+                )
+
+        res = self._build_result(records)
+        res.diff_summary = diff_summary
+        return res
 
     def apply_manual_resolutions(
         self,
@@ -187,52 +208,79 @@ class CatalogSyncPipeline:
         output_report_path: str | Path,
         existing_records: list[SyncRecord],
         resolutions: dict[int, Optional[str]],
+        farmer_path: Optional[str | Path] = None,
+        dev_report_path: Optional[str | Path] = None,
     ) -> SyncResult:
-        work_dir = Path(output_catalog_path).parent
-        safe_catalog = ensure_xlsx(catalog_path, work_dir / "_normalized_catalog.xlsx")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            safe_catalog = ensure_xlsx(catalog_path, tmp_path / "_normalized_catalog.xlsx")
+            catalog = self.load_catalog(safe_catalog)
+            catalog_by_id = {c.product_id: c for c in catalog}
 
-        catalog = self.load_catalog(safe_catalog)
-        catalog_by_id = {c.product_id: c for c in catalog}
+            updated_records: list[SyncRecord] = []
+            for rec in existing_records:
+                if rec.farmer_row_index not in resolutions:
+                    updated_records.append(rec)
+                    continue
 
-        updated_records: list[SyncRecord] = []
-        for rec in existing_records:
-            if rec.farmer_row_index not in resolutions:
+                chosen_id = resolutions[rec.farmer_row_index]
+                if not chosen_id:
+                    rec.status = MatchStatus.UNMATCHED
+                    rec.match_method = "manual_review_unmatched"
+                    rec.reasoning = "Marked as new/unmatched product during manual review."
+                    rec.matched_product_id = None
+                    rec.matched_excel_row = None
+                    rec.matched_catalog_name = None
+                    rec.matched_variant_name = None
+                    rec.catalog_status = None
+                    rec.is_hidden_row = False
+                    rec.old_price = None
+                    rec.old_mrp = None
+                    rec.old_stock = None
+                    rec.new_stock = None
+                    updated_records.append(rec)
+                    continue
+
+                target = catalog_by_id.get(chosen_id)
+                if not target:
+                    raise ValueError(f"Selected product_id '{chosen_id}' does not exist in catalog.")
+
+                rec.status = MatchStatus.AUTO_MATCH
+                rec.confidence = 1.0
+                rec.match_method = "manual_review_approved"
+                rec.reasoning = "Manually mapped to catalog SKU via review UI."
+                rec.matched_product_id = target.product_id
+                rec.matched_excel_row = target.excel_row
+                rec.matched_catalog_name = target.parent_product_name
+                rec.matched_variant_name = target.child_product_name
+                rec.catalog_status = target.status
+                rec.is_hidden_row = target.is_hidden
+                rec.old_price = target.price
+                rec.old_mrp = target.mrp_price
+                rec.old_stock = target.stock
+                rec.new_stock = round(target.stock + rec.packs_to_add, 4)
                 updated_records.append(rec)
-                continue
 
-            chosen_id = resolutions[rec.farmer_row_index]
-            if not chosen_id:
-                rec.status = MatchStatus.UNMATCHED
-                rec.match_method = "manual_review_unmatched"
-                rec.reasoning = "Marked as new/unmatched product during manual review."
-                rec.matched_product_id = None
-                rec.matched_excel_row = None
-                updated_records.append(rec)
-                continue
+            patch_product_workbook(safe_catalog, output_catalog_path, updated_records)
+            generate_audit_report(output_report_path, updated_records)
+            diff_summary = verify_workbook_integrity(safe_catalog, output_catalog_path, updated_records)
 
-            target = catalog_by_id.get(chosen_id)
-            if not target:
-                raise ValueError(f"Selected product_id '{chosen_id}' does not exist in catalog.")
+            if dev_report_path and farmer_path:
+                safe_farmer = ensure_xlsx(farmer_path, tmp_path / "_normalized_farmer.xlsx")
+                farmer_items = self.load_farmer_extract(safe_farmer)
+                generate_dev_audit_report(
+                    dev_report_path=dev_report_path,
+                    catalog=catalog,
+                    farmer_items=farmer_items,
+                    records=updated_records,
+                    diff_summary=diff_summary,
+                    llm_model=self.matcher.model,
+                    llm_enabled=self.matcher.llm_enabled,
+                )
 
-            rec.status = MatchStatus.AUTO_MATCH
-            rec.confidence = 1.0
-            rec.match_method = "manual_review_approved"
-            rec.reasoning = "Manually mapped to catalog SKU via review UI."
-            rec.matched_product_id = target.product_id
-            rec.matched_excel_row = target.excel_row
-            rec.matched_catalog_name = target.parent_product_name
-            rec.matched_variant_name = target.child_product_name
-            rec.catalog_status = target.status
-            rec.is_hidden_row = target.is_hidden
-            rec.old_price = target.price
-            rec.old_mrp = target.mrp_price
-            rec.old_stock = target.stock
-            rec.new_stock = round(target.stock + rec.packs_to_add, 4)
-            updated_records.append(rec)
-
-        patch_product_workbook(safe_catalog, output_catalog_path, updated_records)
-        generate_audit_report(output_report_path, updated_records)
-        return self._build_result(updated_records)
+        res = self._build_result(updated_records)
+        res.diff_summary = diff_summary
+        return res
 
     def _build_result(self, records: list[SyncRecord]) -> SyncResult:
         summary = SyncSummary(

@@ -86,41 +86,37 @@ class HybridProductMatcher:
             best_alias_score = min(100.0, best_alias_score + 1.5)
         return round(best_alias_score, 2)
 
-    def _retrieve_candidates(
-        self, farmer: FarmerItem, catalog: list[CatalogItem], top_k: int = 5
+    def _rank_all_candidates(
+        self, farmer: FarmerItem, catalog: list[CatalogItem]
     ) -> list[MatchCandidate]:
         scored: list[MatchCandidate] = []
         for item in catalog:
             compatible = packs_are_compatible(farmer.normalized_pack, item.normalized_pack)
             raw_score = self._score_pair(farmer, item)
-            # Penalize incompatible pack sizes while still keeping them visible as fallback candidates
             effective_score = raw_score if compatible else round(raw_score * 0.65, 2)
-
-            if effective_score >= self.candidate_cutoff or (raw_score >= 82.0):
-                unit_label = (
-                    f"{item.quantity:g} {item.unit}".strip()
-                    if item.quantity is not None
-                    else item.child_product_name
+            unit_label = (
+                f"{item.quantity:g} {item.unit}".strip()
+                if item.quantity is not None
+                else item.child_product_name
+            )
+            scored.append(
+                MatchCandidate(
+                    product_id=item.product_id,
+                    excel_row=item.excel_row,
+                    parent_product_name=item.parent_product_name,
+                    child_product_name=item.child_product_name,
+                    unit_display=unit_label,
+                    status=item.status,
+                    is_hidden=item.is_hidden,
+                    fuzzy_score=effective_score,
+                    pack_compatible=compatible,
+                    current_price=item.price,
+                    current_mrp=item.mrp_price,
+                    current_stock=item.stock,
                 )
-                scored.append(
-                    MatchCandidate(
-                        product_id=item.product_id,
-                        excel_row=item.excel_row,
-                        parent_product_name=item.parent_product_name,
-                        child_product_name=item.child_product_name,
-                        unit_display=unit_label,
-                        status=item.status,
-                        is_hidden=item.is_hidden,
-                        fuzzy_score=effective_score,
-                        pack_compatible=compatible,
-                        current_price=item.price,
-                        current_mrp=item.mrp_price,
-                        current_stock=item.stock,
-                    )
-                )
-
+            )
         scored.sort(key=lambda c: (c.pack_compatible, c.fuzzy_score), reverse=True)
-        return scored[:top_k]
+        return scored
 
     def _judge_with_groq(
         self, farmer: FarmerItem, candidates: list[MatchCandidate]
@@ -149,8 +145,8 @@ class HybridProductMatcher:
             "2. Distinguish distinct produce (e.g., Rose Apple/Panneer is NOT Water Apple; Red Capsicum is NOT Yellow Capsicum).\n"
             "3. Enforce pack size compatibility (e.g., 0.25 kg = 250 gm = ढाई सौ ग्राम; 0.5 kg = 500 gm = आधा किलो; 1 kg = एक किलो).\n"
             "4. Return AUTO_MATCH only when one candidate clearly matches both produce identity and pack size.\n"
-            "5. Return AMBIGUOUS if two candidates are plausible or pack sizes conflict.\n"
-            "6. Return UNMATCHED if none of the candidates represent the same vegetable/fruit.\n\n"
+            "5. Return AMBIGUOUS if a candidate matches the same produce name/alias (e.g., Rose Apple -> Rose Apple/Panneer) but has a conflicting pack size (e.g., 0.25 kg vs 500 gm / 1 kg) or multiple variants.\n"
+            "6. Return UNMATCHED only when none of the candidates represent the same vegetable/fruit.\n\n"
             f"Farmer Item: {json.dumps({'name': farmer.product_name, 'category': farmer.product_category, 'pack_size': farmer.pack_size, 'unit': farmer.unit}, ensure_ascii=False)}\n"
             f"Catalog Candidates: {json.dumps(candidate_payload, ensure_ascii=False)}"
         )
@@ -171,7 +167,17 @@ class HybridProductMatcher:
             return None
 
     def match_item(self, farmer: FarmerItem, catalog: list[CatalogItem]) -> SyncRecord:
-        candidates = self._retrieve_candidates(farmer, catalog)
+        all_ranked = self._rank_all_candidates(farmer, catalog)
+        nearest_candidates = all_ranked[:3]
+        candidates = [
+            c for c in all_ranked if c.fuzzy_score >= self.candidate_cutoff
+        ][:5]
+
+        norm_pack_str = (
+            f"{farmer.normalized_pack.amount:g} {farmer.normalized_pack.canonical_unit}"
+            if farmer.normalized_pack.amount and farmer.normalized_pack.canonical_unit
+            else "unparsed"
+        )
         pack_display = f"{farmer.pack_size:g} {farmer.unit}".strip()
         catalog_by_id = {c.product_id: c for c in catalog}
 
@@ -186,9 +192,12 @@ class HybridProductMatcher:
             old_stock = matched_item.stock if matched_item else None
             new_stock = round(old_stock + farmer.packs_to_add, 4) if old_stock is not None else None
             return SyncRecord(
+                farmer_canonical_name=farmer.canonical_name,
+                farmer_normalized_pack_display=norm_pack_str,
                 farmer_row_index=farmer.row_index,
                 farmer_product_name=farmer.product_name,
                 farmer_pack_display=pack_display,
+                nearest_candidates=nearest_candidates,
                 delivered_quantity=farmer.delivered_quantity,
                 packs_to_add=farmer.packs_to_add,
                 new_sale_price=farmer.sale_price,
@@ -251,12 +260,30 @@ class HybridProductMatcher:
                     matched_id=llm_verdict.matched_product_id,
                 )
             if llm_verdict.decision == "UNMATCHED":
+                # Find the catalog item with the highest raw name similarity regardless of pack size
+                best_name_item = max(
+                    catalog, key=lambda item: self._score_pair(farmer, item), default=None
+                )
+                best_raw = self._score_pair(farmer, best_name_item) if best_name_item else 0.0
+                if best_name_item and best_raw >= 85.0:
+                    variant_label = best_name_item.child_product_name or best_name_item.unit
+                    return build_record(
+                        status=MatchStatus.AMBIGUOUS,
+                        confidence=round(best_raw / 100.0, 3),
+                        method=f"groq_llm:{self.model}+pack_guard",
+                        reasoning=(
+                            f"Produce name matches '{best_name_item.parent_product_name}' "
+                            f"(ID: {best_name_item.product_id}, catalog pack: {variant_label}), "
+                            f"but Farmer pack ({pack_display}) conflicts. Flagged for manual review."
+                        ),
+                    )
                 return build_record(
                     status=MatchStatus.UNMATCHED,
                     confidence=llm_verdict.confidence,
                     method=f"groq_llm:{self.model}",
                     reasoning=llm_verdict.reasoning,
                 )
+            
             return build_record(
                 status=MatchStatus.AMBIGUOUS,
                 confidence=llm_verdict.confidence,

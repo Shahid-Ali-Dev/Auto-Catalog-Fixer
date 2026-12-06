@@ -72,10 +72,21 @@ class MatchCandidate(BaseModel):
     current_mrp: float
     current_stock: float
 
+class WorkbookDiffSummary(BaseModel):
+    total_rows_checked: int
+    total_cols_checked: int
+    modified_cells_count: int
+    updated_skus_count: int
+    unexpected_modifications: list[str] = Field(default_factory=list)
+    hidden_rows_before: int
+    hidden_rows_after: int
+    integrity_passed: bool
 
 class SyncRecord(BaseModel):
     farmer_row_index: int
     farmer_product_name: str
+    farmer_canonical_name: str = ""
+    farmer_normalized_pack_display: str = ""
     farmer_pack_display: str
     delivered_quantity: float
     packs_to_add: float
@@ -96,8 +107,8 @@ class SyncRecord(BaseModel):
     old_stock: Optional[float] = None
     new_stock: Optional[float] = None
     candidates: list[MatchCandidate] = Field(default_factory=list)
+    nearest_candidates: list[MatchCandidate] = Field(default_factory=list)
     raw_farmer_row: dict[str, Any] = Field(default_factory=dict)
-
 
 class SyncSummary(BaseModel):
     total_farmer_rows: int
@@ -111,3 +122,4 @@ class SyncSummary(BaseModel):
 class SyncResult(BaseModel):
     summary: SyncSummary
     records: list[SyncRecord]
+    diff_summary: Optional[WorkbookDiffSummary] = None

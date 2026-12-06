@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from core.excel_converter import ensure_xlsx
 from core.models import SyncRecord, SyncResult
 from core.pipeline import CatalogSyncPipeline
 
@@ -66,8 +67,10 @@ async def sync_catalog_files(
 
     farmer_path = session_dir / f"farmer_extract{farmer_ext}"
     catalog_path = session_dir / f"product_details{catalog_ext}"
+    safe_catalog_path = session_dir / "_normalized_catalog.xlsx"
     output_catalog_path = session_dir / "Updated_Product_Details.xlsx"
     output_report_path = session_dir / "Sync_Audit_Report.xlsx"
+    dev_report_path = session_dir / "Dev_Detailed_Audit_Report.xlsx"
 
     with farmer_path.open("wb") as buffer:
         shutil.copyfileobj(farmer_file.file, buffer)
@@ -75,21 +78,22 @@ async def sync_catalog_files(
         shutil.copyfileobj(catalog_file.file, buffer)
 
     try:
+        # Persist a normalized .xlsx copy in session_dir for dropdowns & later manual resolutions
+        ensure_xlsx(catalog_path, safe_catalog_path)
+
         pipeline = CatalogSyncPipeline(use_llm=use_llm)
         result: SyncResult = pipeline.run(
             farmer_path=farmer_path,
-            catalog_path=catalog_path,
+            catalog_path=safe_catalog_path,
             output_catalog_path=output_catalog_path,
             output_report_path=output_report_path,
+            dev_report_path=dev_report_path,
         )
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Failed to process workbooks: {exc}") from exc
 
     SESSION_RECORDS[session_id] = result.records
-    
-    safe_catalog_path = session_dir / "_normalized_catalog.xlsx"
 
-    # Also return compact catalog list so React dropdowns allow mapping to any SKU
     catalog_items = [
         {
             "product_id": c.product_id,
@@ -112,17 +116,23 @@ def resolve_ambiguous_matches(session_id: str, payload: ResolutionRequest):
     if not session_dir.exists() or session_id not in SESSION_RECORDS:
         raise HTTPException(status_code=404, detail="Sync session not found.")
 
-    catalog_path = session_dir / "product_details.xlsx"
+    safe_catalog_path = session_dir / "_normalized_catalog.xlsx"
     output_catalog_path = session_dir / "Updated_Product_Details.xlsx"
     output_report_path = session_dir / "Sync_Audit_Report.xlsx"
 
+    farmer_matches = list(session_dir.glob("farmer_extract.*"))
+    farmer_path = farmer_matches[0] if farmer_matches else None
+    dev_report_path = session_dir / "Dev_Detailed_Audit_Report.xlsx"
+
     pipeline = CatalogSyncPipeline(use_llm=False)
     updated_result = pipeline.apply_manual_resolutions(
-        catalog_path=catalog_path,
+        catalog_path=safe_catalog_path,
         output_catalog_path=output_catalog_path,
         output_report_path=output_report_path,
         existing_records=SESSION_RECORDS[session_id],
         resolutions=payload.resolutions,
+        farmer_path=farmer_path,
+        dev_report_path=dev_report_path,
     )
     SESSION_RECORDS[session_id] = updated_result.records
 
@@ -143,8 +153,13 @@ def download_output_file(session_id: str, file_type: str):
         file_path = session_dir / "Updated_Product_Details.xlsx"
     elif file_type == "report":
         file_path = session_dir / "Sync_Audit_Report.xlsx"
+    elif file_type == "dev-report":
+        file_path = session_dir / "Dev_Detailed_Audit_Report.xlsx"
     else:
-        raise HTTPException(status_code=400, detail="file_type must be 'catalog' or 'report'")
+        raise HTTPException(
+            status_code=400,
+            detail="file_type must be 'catalog', 'report', or 'dev-report'",
+        )
 
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Output file not generated yet.")
