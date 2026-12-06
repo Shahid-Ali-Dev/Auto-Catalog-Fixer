@@ -1,0 +1,53 @@
+# backend/cli.py
+import argparse
+from pathlib import Path
+from dotenv import load_dotenv
+from core.pipeline import CatalogSyncPipeline
+
+load_dotenv()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Automated E-Commerce Catalog Sync (Farmer Extract -> Product Details)"
+    )
+    parser.add_argument("--farmer", required=True, help="Path to Farmer Extract .xlsx file")
+    parser.add_argument("--catalog", required=True, help="Path to Product Details .xlsx file")
+    parser.add_argument(
+        "--output",
+        default="output/Updated_Product_Details.xlsx",
+        help="Destination path for patched Product Details .xlsx",
+    )
+    parser.add_argument(
+        "--report",
+        default="output/Sync_Audit_Report.xlsx",
+        help="Destination path for 3-tab Sync Audit Report .xlsx",
+    )
+    parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Disable Groq LLM semantic judge and run purely offline",
+    )
+    args = parser.parse_args()
+
+    pipeline = CatalogSyncPipeline(use_llm=not args.no_llm)
+    result = pipeline.run(
+        farmer_path=Path(args.farmer),
+        catalog_path=Path(args.catalog),
+        output_catalog_path=Path(args.output),
+        output_report_path=Path(args.report),
+    )
+
+    s = result.summary
+    print("\n=== Catalog Sync Complete ===")
+    print(f"Total Farmer Rows : {s.total_farmer_rows}")
+    print(f"Auto-Matched      : {s.auto_matched_count} (Hidden Excel rows: {s.hidden_rows_matched_count})")
+    print(f"Ambiguous Review  : {s.ambiguous_count}")
+    print(f"Unmatched / New   : {s.unmatched_count}")
+    print(f"Groq LLM Active   : {s.llm_used}")
+    print(f"Patched Catalog   : {args.output}")
+    print(f"Audit Report      : {args.report}\n")
+
+
+if __name__ == "__main__":
+    main()
