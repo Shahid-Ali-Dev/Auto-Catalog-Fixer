@@ -1,5 +1,9 @@
 # CatalogSync AI — Automated E-Commerce Catalog & Inventory Updater
 
+* **Live Web Application (React + FastAPI):** https://auto-catalog-fixer.vercel.app/
+* **Full-Stack Source Code (GitHub):** https://github.com/Shahid-Ali-Dev/Auto-Catalog-Fixer
+* **Walkthrough Video:** <https://drive.google.com/file/d/1rWZytOcX4mEcABxxL_zVPdtl1771waa8/view?usp=sharing>
+
 An automated solution that reconciles daily supplier harvest sheets (`Farmer Extract`) with an existing e-commerce catalog (`Product Details`), updating **Sale Price**, **MRP**, and **Stock Quantity** while preserving all other catalog fields and spreadsheet formatting.
 
 The core Python engine runs in two modes using the exact same pipeline:
